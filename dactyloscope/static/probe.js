@@ -553,7 +553,15 @@
       c.own = safe(function () { return Object.prototype.hasOwnProperty.call(fn, 'toString'); }, false);
       c.hasPrototype = safe(function () { return Object.prototype.hasOwnProperty.call(fn, 'prototype') && !/^[A-Z]/.test(path.split('.').pop()) && path !== 'RTCPeerConnection' && path !== 'Worker'; }, false);
       c.name = safe(function () { return fn.name; }); c.length = safe(function () { return fn.length; });
-      c.proxy = safe(function () { try { Object.setPrototypeOf(fn, Object.create(fn)); return false; } catch (e) { return !(e instanceof TypeError); } }, null);
+      // An ordinary function cannot take a prototype whose chain leads back to itself: setPrototypeOf throws
+      // TypeError ("Cyclic __proto__ value"). A Proxy breaks the cycle check (the walk stops at the proxy), so the
+      // call succeeds; that success is the tell. Put the original prototype back so the proxied API keeps working.
+      c.proxy = safe(function () {
+        var orig = Object.getPrototypeOf(fn);
+        try { Object.setPrototypeOf(fn, Object.create(fn)); } catch (e) { return !(e instanceof TypeError); }
+        try { Object.setPrototypeOf(fn, orig); } catch (e) {}
+        return true;
+      }, null);
       c.strLen = safe(function () { return Function.prototype.toString.call(fn).length; });
       c.constructorErr = safe(function () { try { new fn(); return null; } catch (e) { return e.message.slice(0, 60); } });
       if (c.native === false || c.own || c.hasPrototype || c.proxy) lies++;
@@ -718,7 +726,7 @@
     await section('storage', storageProbe);
     await section('timing', async function () { return timingProbe(); });
     var r = null;
-    var body = { created: SEED.created, label: SEED.label, client: SEED.client, network: SEED.network,
+    var body = { created: SEED.created, label: SEED.label, client: SEED.client, network: SEED.network, network_sig: SEED.network_sig,
       probes: RESULTS, probe_errors: ERRORS, elapsed_ms: Date.now() - T0, order: ORDER };
     try { r = await post('/analyze', body); r = await r.json(); } catch (e) { r = { error: errStr(e) }; }
     window.__DACTY_REPORT__ = r;

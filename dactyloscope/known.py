@@ -134,6 +134,10 @@ HTTP_EXPECTATIONS: dict[str, dict[str, Any]] = {
                      "Upgrade-Insecure-Requests", "User-Agent", "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode",
                      "Sec-Fetch-User", "Sec-Fetch-Dest", "Accept-Encoding", "Accept-Language"],
         "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        # Other navigation Accept values real Chrome stable sends: 158 (seen 2026-12-30) puts image/jxl back.
+        "accept_alternatives": [
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        ],
         "accept_encoding": "gzip, deflate, br, zstd",
         "pseudo_order": "m,a,s,p",
         "priority": "u=0, i",
@@ -202,3 +206,21 @@ API_FAMILY: dict[str, str] = {
     "css.-moz-appearance": "firefox",
     "Error.prototype.stack accessor": "firefox",
 }
+
+
+# API paths (probe.js "apis" keys) that Chrome only exposes in a secure context
+# (https, or http on localhost). Measured: Chrome 158 stable on Linux, the same
+# profile on http://127.0.0.1 vs http://<non-loopback host>, 2026-12-30. They
+# are [SecureContext] in the specs, so Firefox hides them the same way.
+SECURE_CONTEXT_APIS: frozenset[str] = frozenset({
+    "crypto.subtle", "navigator.clipboard", "navigator.credentials", "navigator.deviceMemory", "navigator.devicePosture",
+    "navigator.getBattery", "navigator.gpu", "navigator.hid", "navigator.keyboard", "navigator.locks", "navigator.login",
+    "navigator.managed", "navigator.mediaDevices", "navigator.presentation", "navigator.registerProtocolHandler",
+    "navigator.requestMIDIAccess", "navigator.serial", "navigator.serviceWorker", "navigator.setAppBadge",
+    "navigator.storage", "navigator.usb", "navigator.userAgentData", "navigator.virtualKeyboard", "navigator.wakeLock",
+    "navigator.xr", "window.Accelerometer", "window.AudioEncoder", "window.Cache", "window.CookieStore",
+    "window.EyeDropper", "window.FileSystemHandle", "window.Gyroscope", "window.ImageDecoder", "window.LanguageDetector",
+    "window.PaymentRequest", "window.PressureObserver", "window.Summarizer", "window.Translator", "window.VideoEncoder",
+    "window.WebTransport", "window.caches", "window.documentPictureInPicture", "window.ondeviceorientationabsolute",
+    "window.showDirectoryPicker", "window.showOpenFilePicker", "navigator.bluetooth",
+})

@@ -41,6 +41,9 @@ The server is stateless: it stores no reports and has no API. The probe page
 carries the network fingerprint of its own request, runs the probes, posts
 everything to `/analyze` in one request and renders the report it gets back.
 Nothing outlives that request; *Download JSON* on the report is the only copy.
+The seed is HMAC-signed (key derived from the TLS key), so a page script or a
+client that edits the network evidence before posting it gets
+`integrity.seed_tampered`.
 On the Internet, run with `--public` to also leave the client IP out of the report.
 
 On first start it mints a local CA and a leaf certificate under `data/certs/`.
@@ -92,7 +95,7 @@ Scoring is 20 per `fail` plus 6 per `warn`, capped at 100. The verdict is
 ## Reference data
 
 TLS and HTTP/2 shapes come from `captures/*.json`: Chrome 145–152 and
-Firefox 154, captured with `tools/capture_*.py` (see
+Firefox 154 and 157, captured with `tools/capture_*.py` (see
 [`captures/README.md`](captures/README.md)). Header expectations for Chrome 152
 and Firefox 154 are embedded in `known.py`.
 
@@ -106,10 +109,22 @@ What real headless browsers score on a Linux box, for calibration:
 |---|---|---|
 | Chrome 152 `--headless=new` | 52 | `HeadlessChrome` UA, SwiftShader WebGL, no fine pointer / hover |
 | Firefox 154 `--headless` | 12 | no fine pointer / hover |
+| Chrome 158 / Firefox 157 headed, fresh profile, plain HTTP (loopback and non-loopback host) | 0 | nothing |
 | A non-Chromium engine spoofing a Chrome 147 profile | 100 | JS-engine tells, canvas/audio noise, hooked natives, `webdriver*` globals, worker mismatch, missing Chrome APIs |
 
 Headless captures are useful for regressions. A baseline for "does this pass as
 Chrome" should come from a headed browser on the OS the profile claims.
+
+A page served over plain HTTP to a non-loopback host is not a secure context:
+real browsers then hide every `[SecureContext]` API and send no Client Hints or
+Fetch Metadata, so those expectations are dropped there; the reverse (such APIs
+present on an insecure page) is reported as `apis.secure_only_exposed`.
+
+## Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -t .
+```
 
 ## Scope
 

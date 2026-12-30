@@ -1,0 +1,103 @@
+{
+ "_meta": {
+  "browser": "Firefox 157.0.1 (snap, linux x86_64, headed, fresh profile)",
+  "captured": "2026-12-30",
+  "tool": "tools/capture_clienthello.py",
+  "note": "Same as Firefox 154 except supported_groups no longer offers ffdhe2048/ffdhe3072 (0x100, 0x101). NSS uses a fixed extension order; SNI 0 leads when a hostname is sent (captured against https://localhost)."
+ },
+ "ciphers": [
+  "0x1301",
+  "0x1303",
+  "0x1302",
+  "0xc02b",
+  "0xc02f",
+  "0xcca9",
+  "0xcca8",
+  "0xc02c",
+  "0xc030",
+  "0xc013",
+  "0xc014",
+  "0x9c",
+  "0x9d",
+  "0x2f",
+  "0x35"
+ ],
+ "extensions": [
+  0,
+  23,
+  65281,
+  10,
+  11,
+  35,
+  16,
+  5,
+  34,
+  18,
+  51,
+  43,
+  13,
+  45,
+  28,
+  27,
+  65037
+ ],
+ "groups": [
+  "0x11ec",
+  "0x1d",
+  "0x17",
+  "0x18",
+  "0x19"
+ ],
+ "sigalgs": [
+  "0x403",
+  "0x503",
+  "0x603",
+  "0x804",
+  "0x805",
+  "0x806",
+  "0x401",
+  "0x501",
+  "0x601",
+  "0x203",
+  "0x201"
+ ],
+ "alpn": [
+  "h2",
+  "http/1.1"
+ ],
+ "keyshare": [
+  [
+   "0x11ec",
+   1216
+  ],
+  [
+   "0x1d",
+   32
+  ],
+  [
+   "0x17",
+   65
+  ]
+ ],
+ "compress_cert": [
+  "0x1",
+  "0x2",
+  "0x3"
+ ],
+ "supported_versions": [
+  "0x304",
+  "0x303"
+ ],
+ "extension_bodies_hex": {
+  "23": "",
+  "65281": "00",
+  "11": "0100",
+  "35": "",
+  "5": "0100000000",
+  "34": "00080403050306030203",
+  "18": "",
+  "28": "4001",
+  "65037": "0000010001e00020f308560366f7072940a245f36c421926e9dc440e974b1547ec35eb2705895b4800f07ebe681e380147501d7357cd1c2a4b403448e5a3c51b1ccfebe5630611e705c471d141ea45d44a6c69a394ae9217e89eee2907ec9524fa9bf79f08a1e028341571815e8e61cbe92b2d96310f05c3dde4e0ffbe44cbaa30f718bfaf0da30005fbe7fadea2656f8ae4c5a31612e4ab52e8e8a41ee83e2ca9a94266fd2409c0113e98efcc14d0b80d19d3163c1ec419a2ee9050dfcb9d80669ae6232ae751c26400ca29b762f8e01323b478fb8b1f964ff395f3698f19bfd51abf98e0b2266ec8786f8326326e79cabeb4ef9afd1cd662529384cc17ceefc7df54b06b14e3120b720b1912fd368a33e8fd5ec0a03c649ca1"
+ },
+ "client_hello_len": 1887
+}

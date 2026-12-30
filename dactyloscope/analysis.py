@@ -12,6 +12,7 @@ import zoneinfo
 from typing import Any
 
 from . import known as known_mod
+from . import tls as tls_mod
 
 WEIGHTS = {"fail": 20, "warn": 6, "info": 0}
 
@@ -67,6 +68,10 @@ def parse_ua(ua: str | None) -> dict[str, Any]:
     return out
 
 
+# Chromium browsers that send a plain Chrome User-Agent but their own Sec-CH-UA brand.
+CHROMIUM_DERIVATIVE_BRANDS = frozenset({"Brave", "Vivaldi", "Samsung Internet", "YaBrowser", "Yandex", "Whale"})
+
+
 def tls_family_of(ua_family: str) -> str | None:
     return {"chrome": "chrome", "edge": "chrome", "opera": "chrome", "firefox": "firefox"}.get(ua_family)
 
@@ -80,13 +85,34 @@ def engine_of(ua_family: str) -> str | None:
 # HTTP header comparison
 # ---------------------------------------------------------------------------
 
+_LOOPBACK_RE = re.compile(r"^(localhost|[^:]*\.localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$", re.I)
+
+# Headers and values a browser only sends to a potentially trustworthy origin
+# (https, or http on localhost / loopback). Over plain HTTP to any other host
+# Chrome sends no Client Hints and no Fetch Metadata, and advertises only
+# "gzip, deflate".
+SECURE_ONLY_HEADERS = ("sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "sec-fetch-site", "sec-fetch-mode",
+                       "sec-fetch-user", "sec-fetch-dest", "priority")
+INSECURE_ACCEPT_ENCODING = "gzip, deflate"
+
+
+def secure_origin(scheme: str | None, host: str | None) -> bool:
+    """Is this origin potentially trustworthy (a secure context) in the W3C Secure Contexts sense?"""
+    if scheme == "https":
+        return True
+    return bool(host and _LOOPBACK_RE.match(host.strip()))
+
+
 def match_http(req: Any, net: dict[str, Any]) -> dict[str, Any]:
     ua = parse_ua(req.header("user-agent"))
     fam = tls_family_of(ua["family"]) or ua["family"]
     exp = known_mod.HTTP_EXPECTATIONS.get(fam)
     names = [k for k, _ in req.headers if not k.startswith(":")]
     lower = [n.lower() for n in names]
-    out: dict[str, Any] = {"claimed_family": ua["family"], "reference": fam if exp else None, "differences": []}
+    secure = secure_origin(getattr(getattr(req, "conn", None), "scheme", None) or net.get("scheme"),
+                           req.header("host") or req.header(":authority"))
+    out: dict[str, Any] = {"claimed_family": ua["family"], "reference": fam if exp else None, "differences": [],
+                           "secure_origin": secure}
     if not exp:
         out["reference"] = None
         return out
@@ -97,7 +123,8 @@ def match_http(req: Any, net: dict[str, Any]) -> dict[str, Any]:
     exp_present = [h for h in expected if h in lower]
     if present != exp_present:
         out["differences"].append({"what": "header order", "observed": present, "expected": exp_present})
-    missing = [h for h in expected if h not in lower and h not in ("connection", "host", "te", "priority", "sec-fetch-user")]
+    missing = [h for h in expected if h not in lower and h not in ("connection", "host", "te", "priority", "sec-fetch-user")
+               and (secure or h not in SECURE_ONLY_HEADERS)]
     if missing:
         out["differences"].append({"what": "missing headers", "expected": missing})
     if not is_h2:
@@ -107,12 +134,13 @@ def match_http(req: Any, net: dict[str, Any]) -> dict[str, Any]:
         if wrong:
             out["differences"].append({"what": "header casing", "observed": wrong})
     acc = req.header("accept")
-    if acc and acc != exp["accept"]:
+    if acc and acc != exp["accept"] and acc not in exp.get("accept_alternatives", ()):
         out["differences"].append({"what": "Accept", "observed": acc, "expected": exp["accept"]})
     enc = req.header("accept-encoding")
-    if enc and enc != exp["accept_encoding"]:
-        out["differences"].append({"what": "Accept-Encoding", "observed": enc, "expected": exp["accept_encoding"]})
-    if exp["client_hints"] and not req.header("sec-ch-ua"):
+    exp_enc = exp["accept_encoding"] if secure else INSECURE_ACCEPT_ENCODING
+    if enc and enc != exp_enc:
+        out["differences"].append({"what": "Accept-Encoding", "observed": enc, "expected": exp_enc})
+    if exp["client_hints"] and secure and not req.header("sec-ch-ua"):
         out["differences"].append({"what": "Client Hints", "observed": None, "expected": "sec-ch-ua, sec-ch-ua-mobile, sec-ch-ua-platform"})
     if not exp["client_hints"] and req.header("sec-ch-ua"):
         out["differences"].append({"what": "Client Hints", "observed": req.header("sec-ch-ua"), "expected": "none (Firefox sends no Sec-CH-UA)"})
@@ -163,6 +191,26 @@ def _network_checks(f: Findings, net: dict[str, Any], ua: dict[str, Any], identi
     h2 = net.get("h2")
     http = net.get("http") or {}
     want_fam = tls_family_of(ua["family"])
+    # --- seed / request integrity -----------------------------------------
+    si = net.get("seed_integrity")
+    if si == "tampered":
+        f.fail("integrity.seed_tampered", "integrity",
+               "the network fingerprint the page posted back is not the one the server measured (signature mismatch): "
+               "the TLS / HTTP-2 / header evidence below was edited in the page or forged")
+    elif si == "unsigned":
+        f.fail("integrity.seed_unsigned", "integrity",
+               "the report was posted without the server's seed signature: the network evidence is unverified")
+    for sub in net.get("requests") or []:
+        if not isinstance(sub, dict):
+            continue
+        if sub.get("user_agent") and http.get("user_agent") and sub["user_agent"] != http["user_agent"]:
+            f.fail("http.analyze_ua_mismatch", "http", "the probe results were posted with a different User-Agent than the page was loaded with",
+                   {"navigation": http.get("user_agent"), "analyze": sub["user_agent"]})
+        # Shapes, not JA4: a resumed connection adds pre_shared_key, which JA4 counts and compare_shapes ignores.
+        nav_shape = (tls or {}).get("shape")
+        if isinstance(sub.get("tls_shape"), dict) and nav_shape and (d := tls_mod.compare_shapes(sub["tls_shape"], dict(nav_shape, extension_order="random"))):
+            f.fail("tls.analyze_mismatch", "tls", "the probe results were posted over a TLS connection whose ClientHello differs from the page load's "
+                   "(page and results come from different clients): " + "; ".join(d), {"differences": d, "analyze_ja4": sub.get("ja4")})
     # --- TLS ------------------------------------------------------------
     if tls and tls.get("shape"):
         m = tls.get("match") or {}
@@ -177,7 +225,14 @@ def _network_checks(f: Findings, net: dict[str, Any], ua: dict[str, Any], identi
                        {"claimed": ua["family"], "tls": m.get("exact_matches")})
             elif ua["major"] and m.get("closest_family") == want_fam:
                 majors = [int(re.search(r"(\d+)", x).group(1)) for x in m.get("exact_matches", []) if re.search(r"(\d+)", x)]
-                if majors and ua["major"] not in majors and want_fam == "chrome":
+                newest = max((r["major"] for r in getattr(known, "tls", []) if r.get("family") == want_fam), default=None)
+                if majors and ua["major"] not in majors and want_fam == "chrome" and newest and ua["major"] > newest and newest in majors:
+                    # Newer than every reference capture, with the newest reference's shape: the expected case
+                    # for a current browser until someone captures it. Not evidence of a spoof.
+                    f.info("tls.newer_than_references", "tls",
+                           f"UA claims Chrome {ua['major']}, newer than the newest reference capture (Chrome {newest}); "
+                           f"the ClientHello is unchanged from Chrome {newest}", {"claimed_major": ua["major"], "newest_reference": newest})
+                elif majors and ua["major"] not in majors and want_fam == "chrome":
                     lo, hi = min(majors), max(majors)
                     f.warn("tls.major_mismatch", "tls",
                            f"UA claims Chrome {ua['major']} but the ClientHello shape is the one of Chrome {lo}{'–' + str(hi) if hi != lo else ''}",
@@ -250,7 +305,12 @@ def _network_checks(f: Findings, net: dict[str, Any], ua: dict[str, Any], identi
         vs = re.findall(r'"([^"]+)";v="(\d+)"', ch_ua)
         brand_major = {b: int(v) for b, v in vs}
         exp_brand = {"chrome": "Google Chrome", "edge": "Microsoft Edge", "opera": "Opera"}.get(ua["family"])
-        if exp_brand and exp_brand not in brand_major:
+        derivative = sorted(set(brand_major) & CHROMIUM_DERIVATIVE_BRANDS)
+        if exp_brand == "Google Chrome" and exp_brand not in brand_major and derivative \
+                and brand_major.get("Chromium") == ua["major"]:
+            # Brave, Vivaldi, Samsung Internet… send a Chrome UA but brand themselves in Client Hints.
+            f.info("http.ch_ua_derivative", "http", f"Sec-CH-UA names {', '.join(derivative)}: a Chromium derivative with a Chrome UA", ch_ua)
+        elif exp_brand and exp_brand not in brand_major:
             f.fail("http.ch_ua_brand", "http", f"Sec-CH-UA lacks the {exp_brand!r} brand", ch_ua)
         elif exp_brand and brand_major.get(exp_brand) != ua["major"]:
             f.fail("http.ch_ua_major", "http", f"Sec-CH-UA says {exp_brand} {brand_major.get(exp_brand)} but the UA says {ua['major']}", ch_ua)
@@ -277,6 +337,8 @@ def _js_checks(f: Findings, p: dict[str, Any], net: dict[str, Any], ua: dict[str
     hdr = {k.lower(): v for k, v in (http.get("headers") or [])}
     fam = ua["family"]
     is_chromium = fam in ("chrome", "edge", "opera")
+    # A non-secure context (plain http to a non-loopback host) hides every [SecureContext] API in a real browser.
+    insecure = (p.get("document") or {}).get("isSecureContext") is False
 
     # ---- navigator vs headers --------------------------------------------
     if nav:
@@ -310,7 +372,9 @@ def _js_checks(f: Findings, p: dict[str, Any], net: dict[str, Any], ua: dict[str
                 f.fail("nav.vendor", "navigator", f"navigator.vendor is {nav.get('vendor')!r}; Chromium reports 'Google Inc.'")
             if nav.get("productSub") != "20030107":
                 f.fail("nav.productSub", "navigator", f"navigator.productSub is {nav.get('productSub')!r}; Chromium reports '20030107'")
-            if "deviceMemory" not in nav or nav.get("deviceMemory") is None:
+            if insecure:
+                pass  # deviceMemory is [SecureContext]
+            elif "deviceMemory" not in nav or nav.get("deviceMemory") is None:
                 f.fail("nav.deviceMemory_missing", "navigator", "navigator.deviceMemory missing; Chromium exposes it")
             elif nav["deviceMemory"] not in (0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128):
                 f.warn("nav.deviceMemory_value", "navigator", f"navigator.deviceMemory {nav['deviceMemory']} is not a value Chrome reports (powers of two from 0.25)")
@@ -319,7 +383,9 @@ def _js_checks(f: Findings, p: dict[str, Any], net: dict[str, Any], ua: dict[str
                 f.warn("nav.plugins_empty", "automation", "navigator.plugins is empty; desktop Chrome lists 5 PDF plugins")
             elif len(plugins) != 5 and not ua["mobile"]:
                 f.info("nav.plugins_count", "navigator", f"navigator.plugins has {len(plugins)} entries; desktop Chrome has 5", [x.get("name") for x in plugins])
-            if nav.get("userAgentData") is None:
+            if nav.get("userAgentData") is None and insecure:
+                pass  # userAgentData is [SecureContext]
+            elif nav.get("userAgentData") is None:
                 f.fail("nav.uadata_missing", "navigator", "navigator.userAgentData missing on a Chromium UA")
             else:
                 uad = nav["userAgentData"]
@@ -331,7 +397,9 @@ def _js_checks(f: Findings, p: dict[str, Any], net: dict[str, Any], ua: dict[str
                 exp_pl = {"windows": "Windows", "macos": "macOS", "linux": "Linux", "android": "Android", "chromeos": "Chrome OS"}.get(ua["os"])
                 if exp_pl and uad.get("platform") != exp_pl:
                     f.fail("nav.uadata_platform", "navigator", f"userAgentData.platform {uad.get('platform')!r} vs UA OS {ua['os']}")
-                he = nav.get("uaHighEntropy") or {}
+                he = ((p.get("uadata") or {}).get("highEntropy") or {})
+                if not isinstance(he, dict) or he.get("__err"):
+                    he = {}
                 if he.get("uaFullVersion") and ua["major"] and not str(he["uaFullVersion"]).startswith(f"{ua['major']}."):
                     f.fail("nav.uadata_fullversion", "navigator", f"uaFullVersion {he['uaFullVersion']} vs UA major {ua['major']}")
                 if he.get("platformVersion") is not None and ua["os"] == "windows":
@@ -441,12 +509,13 @@ def _js_checks(f: Findings, p: dict[str, Any], net: dict[str, Any], ua: dict[str
     if apis:
         exp_fam = "chrome" if is_chromium else ("firefox" if fam == "firefox" else None)
         if exp_fam:
-            missing = [k for k, fmly in known_mod.API_FAMILY.items() if fmly == exp_fam and apis.get(k) is False]
+            missing = [k for k, fmly in known_mod.API_FAMILY.items() if fmly == exp_fam and apis.get(k) is False
+                       and not (insecure and k in known_mod.SECURE_CONTEXT_APIS)]
             foreign = [k for k, fmly in known_mod.API_FAMILY.items() if fmly != exp_fam and apis.get(k) is True]
             if missing:
                 f.add("apis.missing", "fail" if len(missing) >= 3 else "warn", "apis",
                       f"{len(missing)} {exp_fam.capitalize()}-specific APIs are missing: {', '.join(missing[:8])}{'…' if len(missing) > 8 else ''}", missing)
-            if exp_fam == "chrome" and apis.get("navigator.bluetooth") is not None:
+            if exp_fam == "chrome" and apis.get("navigator.bluetooth") is not None and not insecure:
                 has_bt = apis["navigator.bluetooth"] is True
                 if ua["os"] == "linux" and has_bt:
                     f.info("apis.bluetooth_linux", "apis", "navigator.bluetooth is present; Linux desktop Chrome does not ship Web Bluetooth by default")
@@ -459,16 +528,28 @@ def _js_checks(f: Findings, p: dict[str, Any], net: dict[str, Any], ua: dict[str
                                     "BroadcastChannel", "TextEncoder", "structuredClone", "AbortController", "Intl.Segmenter",
                                     "crypto.subtle", "RTCPeerConnection", "Notification", "PerformanceObserver", "CompressionStream",
                                     "navigator.mediaDevices", "speechSynthesis", "AudioContext", "MediaSource", "WebGL2RenderingContext")
-                        if apis.get(k) is False]
+                        if apis.get(k) is False and not (insecure and k in known_mod.SECURE_CONTEXT_APIS)]
         if core_missing:
             f.add("apis.core_missing", "fail" if len(core_missing) >= 4 else "warn", "apis",
                   f"{len(core_missing)} APIs every current browser has are missing: {', '.join(core_missing)}", core_missing)
+
+        if insecure:
+            exposed = sorted(k for k in known_mod.SECURE_CONTEXT_APIS if apis.get(k) is True)
+            if exposed:
+                f.add("apis.secure_only_exposed", "fail" if len(exposed) >= 3 else "warn", "apis",
+                      f"the page is not a secure context, yet {len(exposed)} [SecureContext]-only APIs are exposed "
+                      f"(a real browser hides them; something defines them by hand): {', '.join(exposed[:8])}"
+                      f"{'…' if len(exposed) > 8 else ''}", exposed)
 
     # ---- screen / window ----------------------------------------------------------
     sc = p.get("screen") or {}
     if sc:
         ow, oh, iw, ih = sc.get("outerWidth"), sc.get("outerHeight"), sc.get("innerWidth"), sc.get("innerHeight")
-        if ow == 0 or oh == 0:
+        hidden = (p.get("document") or {}).get("visibility") == "hidden" or (p.get("automation") or {}).get("visibilityState") == "hidden"
+        if (ow == 0 or oh == 0) and hidden:
+            # Chrome reports outerWidth/outerHeight 0 for a tab that has never been shown (opened in the background).
+            f.info("screen.outer_zero_hidden", "screen", "window.outerWidth/outerHeight is 0 in a hidden tab (normal for a background tab)", {"outer": [ow, oh]})
+        elif ow == 0 or oh == 0:
             f.fail("screen.outer_zero", "automation", "window.outerWidth/outerHeight is 0 (headless)", {"outer": [ow, oh]})
         elif iw and ow and iw > ow:
             f.warn("screen.inner_gt_outer", "screen", "innerWidth exceeds outerWidth", {"inner": [iw, ih], "outer": [ow, oh]})
@@ -504,9 +585,19 @@ def _js_checks(f: Findings, p: dict[str, Any], net: dict[str, Any], ua: dict[str
                 f.warn("tz.unknown_zone", "timezone", f"unknown IANA zone {iana!r}")
         if not iana:
             f.warn("tz.no_intl_zone", "timezone", "Intl.DateTimeFormat().resolvedOptions().timeZone is empty")
-        if tz.get("offsetJan") is not None and tz.get("offsetJan") == tz.get("offsetJul") and iana and any(
-                iana.startswith(x) for x in ("Europe/", "America/New_York", "America/Los_Angeles", "America/Chicago", "America/Denver", "Australia/Sydney")):
-            f.warn("tz.no_dst", "timezone", f"{iana} observes DST but January and July offsets are equal", tz)
+        if iana and tz.get("offsetJan") is not None and tz.get("offsetJul") is not None:
+            # What the zone database says for 1 January and 1 July of this year, local midnight (as the probe measures).
+            try:
+                z = zoneinfo.ZoneInfo(iana)
+                yr = _dt.datetime.now(z).year
+                exp_jan, exp_jul = (-int(_dt.datetime(yr, mo, 1, tzinfo=z).utcoffset().total_seconds() // 60) for mo in (1, 7))
+                if (tz["offsetJan"], tz["offsetJul"]) != (exp_jan, exp_jul):
+                    what = "observes DST but January and July offsets are equal" if exp_jan != exp_jul and tz["offsetJan"] == tz["offsetJul"] \
+                        else f"January/July offsets {tz['offsetJan']}/{tz['offsetJul']} do not match the zone ({exp_jan}/{exp_jul})"
+                    f.warn("tz.no_dst" if exp_jan != exp_jul and tz["offsetJan"] == tz["offsetJul"] else "tz.seasonal_mismatch",
+                           "timezone", f"{iana} {what}", tz)
+            except (zoneinfo.ZoneInfoNotFoundError, KeyError, ValueError):
+                pass
         loc = tz.get("intlLocale")
         langs = (nav.get("languages") or [None])
         if loc and langs and langs[0] and loc.split("-")[0].lower() != str(langs[0]).split("-")[0].lower():

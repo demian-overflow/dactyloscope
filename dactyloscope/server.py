@@ -13,6 +13,8 @@ One asyncio process, two listeners:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import mimetypes
@@ -114,6 +116,28 @@ class Response:
 
 
 # ---------------------------------------------------------------------------
+# Seed signing: the page carries its own network fingerprint back to /analyze,
+# so the server signs it. A page script (or a client posting directly) that
+# edits the TLS/HTTP-2/header evidence can no longer pass it off as measured.
+# ---------------------------------------------------------------------------
+
+def _canon(obj: Any) -> Any:
+    """JSON round-trip normal form: what survives JSON.parse/JSON.stringify in the page unchanged."""
+    if isinstance(obj, dict):
+        return {str(k): _canon(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_canon(v) for v in obj]
+    if isinstance(obj, float) and obj.is_integer() and abs(obj) < 2 ** 53:
+        return int(obj)
+    return obj
+
+
+def seed_signature(key: bytes, network: dict[str, Any]) -> str:
+    blob = json.dumps(_canon(network), sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hmac.new(key, blob.encode(), hashlib.sha256).hexdigest()
+
+
+# ---------------------------------------------------------------------------
 # Application (routing)
 # ---------------------------------------------------------------------------
 
@@ -124,9 +148,11 @@ class App:
     the JS probes and posts everything back to ``POST /analyze`` in one request, which returns the finished report.
     """
 
-    def __init__(self, known: KnownShapes, ca_pem: Path, public: bool = False) -> None:
+    def __init__(self, known: KnownShapes, ca_pem: Path, public: bool = False, seed_key: bytes | None = None) -> None:
         # public: an Internet-facing instance; the client IP is left out of the report.
+        # seed_key: HMAC key for the page seed; pass a stable one so pages survive a restart.
         self.public = public
+        self.seed_key = seed_key or secrets.token_bytes(32)
         self.known = known
         self.ca_pem = ca_pem
         self.started = time.time()
@@ -183,12 +209,14 @@ class App:
         net["http"] = req.http_json()
         net["http"]["match"] = analysis.match_http(req, net)
         net["requests"] = []
+        net = _canon(json.loads(json.dumps(net, default=str)))
         seed = {
             "dactyloscope_version": __version__,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "label": req.query.get("label"),
             "client": None if self.public else {"ip": req.conn.peer_ip, "port": req.conn.peer_port},
             "network": net,
+            "network_sig": seed_signature(self.seed_key, net),
         }
         # "<" escaped so header values can't close the <script> element.
         blob = json.dumps(seed, default=str).replace("<", "\\u003c")
@@ -207,6 +235,13 @@ class App:
         probes = data.get("probes") if isinstance(data.get("probes"), dict) else {}
         errors = data.get("probe_errors") if isinstance(data.get("probe_errors"), dict) else {}
         net = data["network"]
+        sig = data.get("network_sig")
+        if not isinstance(sig, str):
+            net["seed_integrity"] = "unsigned"
+        elif not hmac.compare_digest(sig, seed_signature(self.seed_key, net)):
+            net["seed_integrity"] = "tampered"
+        else:
+            net["seed_integrity"] = "verified"
         if not isinstance(net.get("requests"), list):
             net["requests"] = []
         net["requests"].append(self._subrequest(req))
@@ -224,7 +259,10 @@ class App:
         return {"method": req.method, "path": req.path, "version": req.version,
                 "connection_id": req.conn.id, "http_version": req.conn.http_version,
                 "headers": [[k, v] for k, v in req.headers],
-                "ja3": (req.conn.tls or {}).get("ja3", {}).get("hash") if req.conn.tls else None}
+                "user_agent": req.header("user-agent"),
+                "ja3": (req.conn.tls or {}).get("ja3", {}).get("hash") if req.conn.tls else None,
+                "ja4": (req.conn.tls or {}).get("ja4", {}).get("hash") if req.conn.tls else None,
+                "tls_shape": (req.conn.tls or {}).get("shape") if req.conn.tls else None}
 
 
 # ---------------------------------------------------------------------------

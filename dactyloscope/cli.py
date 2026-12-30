@@ -36,7 +36,10 @@ def cmd_serve(a: argparse.Namespace) -> int:
     known = KnownShapes().load([Path(d) for d in a.captures] if a.captures else None)
     log.info("loaded %d TLS and %d HTTP/2 reference captures", len(known.tls), len(known.h2))
     host_for_url = "127.0.0.1" if a.host in ("0.0.0.0", "::", "") else a.host
-    app = server.App(known, ca_pem, public=a.public)
+    # Seed HMAC key derived from the TLS key: stable across restarts and replicas that share the certificate.
+    import hashlib
+    seed_key = hashlib.sha256(b"dactyloscope seed v1\0" + key.read_bytes()).digest()
+    app = server.App(known, ca_pem, public=a.public, seed_key=seed_key)
     ctx = server.make_ssl_context(pem, key)
     log.info("Dactyloscope %s — probe page https://%s:%d/  plain %s  CA %s", __version__, host_for_url, a.tls_port,
              f"http://{host_for_url}:{a.plain_port}" if a.plain_port else None, ca_pem)
